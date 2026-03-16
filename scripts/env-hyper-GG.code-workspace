@@ -1,0 +1,10 @@
+{
+    "folders": [
+        {
+            "path": ".."
+        },
+        {
+            "path": "../../game_ppo_training"
+        }
+    ]
+}

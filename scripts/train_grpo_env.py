@@ -58,6 +58,7 @@ from gin_rummy_environment_function import (
 from liars_dice_environment_function import (
     rollout_full_prompt_and_completion_parallelized_curriculum as liars_dice_rollout_full_prompt_and_completion_parallelized_curriculum,
     rollout_reward_func as liars_dice_rollout_reward_func,
+    rollout_last_prompt_and_completion_parallelized_curriculum as liars_dice_rollout_last_prompt_and_completion_parallelized_curriculum
 )
 
 LOCAL_RANK = int(os.getenv("LOCAL_RANK", "0"))
@@ -66,6 +67,7 @@ STANDARD_GRPO_PROMPT_COLUMN = "prompt"
 
 GAMES_TO_TASK_ID_RANGE = {
     "goofspiel": (0, 99999999),
+    "goof_spiel": (0, 99999999),
     "liars_dice": (100000000, 199999999),
     "leduc_poker": (200000000, 299999999),
     "gin_rummy": (300000000, 399999999),
@@ -84,8 +86,6 @@ class TrainingArguments(GRPOConfig):
     disable_action_mask: Optional[bool] = field(default=False)
     initial_max_turn: Optional[int] = field(default=2)
     rollouts_per_stage: Optional[int] = field(default=1280)
-    rollout_warmup_rollouts: Optional[int] = field(default=None)
-    mcts_warmup_optimizer_steps: Optional[int] = field(default=None)
     environment_name: Optional[str] = field(default=None)
 
 def print_trainable_parameters(model):
@@ -822,47 +822,29 @@ def main():
             
         print("train_ds.column_names: ", train_ds.column_names)
 
-        # Hard code max_steps to 300
-        max_steps = 300
+        max_steps = train_request.get("max_steps", -1)
         log_info(f"max_steps: {max_steps}")
-        if max_steps is not None and max_steps != -1:
-            training_args.max_steps = int(max_steps)
-            log_info(f"Applied training_args.max_steps: {training_args.max_steps}")
-
-        if (
-            training_args.environment_name == "gin_rummy"
-            and training_args.use_vllm
-            and training_args.vllm_importance_sampling_correction
-            and training_args.vllm_importance_sampling_mode in ("sequence_mask", "sequence_truncate")
-        ):
-            prev_mode = training_args.vllm_importance_sampling_mode
-            training_args.vllm_importance_sampling_mode = "token_truncate"
-            log_info(
-                f"Switched vLLM IS mode for gin_rummy: {prev_mode} -> "
-                f"{training_args.vllm_importance_sampling_mode}"
-            )
 
         # # First time rollout use default GRPO trainer
         if is_reasoning_tokenizer(tokenizer):
-            print("Training reasoning tokenizer model")
-            if training_args.environment_name in ("goof_spiel", "goofspiel"):
+            print(f"Training reasoning model with GRPOTrainer")
+            if training_args.environment_name == "goof_spiel":
                 rollout_func = goof_spiel_rollout_last_prompt_and_completion_parallelized_curriculum
                 reward_func = goof_spiel_rollout_reward_func
                 training_args.initial_max_turn = 1
                 trainer_class = GRPOTrainer
             elif training_args.environment_name == "gin_rummy":
-                rollout_func = gin_rummy_rollout_full_prompt_and_completion_parallelized_curriculum
+                rollout_func = gin_rummy_rollout_last_prompt_and_completion_parallelized_curriculum
                 reward_func = gin_rummy_rollout_reward_func
-                training_args.initial_max_turn = 50
-                trainer_class = ActionMaskedGRPOTrainer
+                training_args.initial_max_turn = 4
+                trainer_class = GRPOTrainer
             elif training_args.environment_name == "liars_dice":
-                rollout_func = liars_dice_rollout_full_prompt_and_completion_parallelized_curriculum
+                rollout_func = liars_dice_rollout_last_prompt_and_completion_parallelized_curriculum
                 reward_func = liars_dice_rollout_reward_func
-                trainer_class = ActionMaskedGRPOTrainer
-            else:
-                raise ValueError(f"Unsupported environment_name: {training_args.environment_name}")
+                training_args.initial_max_turn = 3
+                trainer_class = GRPOTrainer
             
-            print(f"Training reasoning model with {trainer_class.__name__}")
+            print("Training reasoning model with GRPOTrainer")
             training_args.max_completion_length = 2048
             training_args.vllm_max_model_length += 2048
             trainer = trainer_class(
@@ -885,25 +867,24 @@ def main():
                 ],
             )
         elif training_args.disable_action_mask:
-            if training_args.environment_name in ("goof_spiel", "goofspiel"):
+            if training_args.environment_name == "goof_spiel":
                 rollout_func = goof_spiel_rollout_last_prompt_and_completion_parallelized_curriculum
                 reward_func = goof_spiel_rollout_reward_func
                 training_args.initial_max_turn = 1
                 trainer_class = GRPOTrainer
             elif training_args.environment_name == "gin_rummy":
-                rollout_func = gin_rummy_rollout_full_prompt_and_completion_parallelized_curriculum
+                rollout_func = gin_rummy_rollout_last_prompt_and_completion_parallelized_curriculum
                 reward_func = gin_rummy_rollout_reward_func
-                training_args.initial_max_turn = 5
+                training_args.initial_max_turn = 4
                 trainer_class = GRPOTrainer
             elif training_args.environment_name == "liars_dice":
-                rollout_func = liars_dice_rollout_full_prompt_and_completion_parallelized_curriculum
+                rollout_func = liars_dice_rollout_last_prompt_and_completion_parallelized_curriculum
                 reward_func = liars_dice_rollout_reward_func
+                training_args.initial_max_turn = 3
                 trainer_class = GRPOTrainer
-            else:
-                raise ValueError(f"Unsupported environment_name: {training_args.environment_name}")
             
             print("Training reasoning model with GRPOTrainer")
-            training_args.max_completion_length = 32
+            training_args.max_completion_length = 16
             trainer = trainer_class(
                 model=model,
                 rollout_func=rollout_func,
@@ -924,24 +905,23 @@ def main():
                 ],
             )
         else:
-            if training_args.environment_name in ("goof_spiel", "goofspiel"):
+            if training_args.environment_name == "goof_spiel":
                 rollout_func = goof_spiel_rollout_full_prompt_and_completion_parallelized_curriculum
                 reward_func = goof_spiel_rollout_reward_func
                 trainer_class = ActionMaskedGRPOTrainer
             elif training_args.environment_name == "gin_rummy":
                 rollout_func = gin_rummy_rollout_full_prompt_and_completion_parallelized_curriculum
                 reward_func = gin_rummy_rollout_reward_func
-                training_args.initial_max_turn = 30
+                training_args.initial_max_turn = 4
                 trainer_class = ActionMaskedGRPOTrainer
             elif training_args.environment_name == "liars_dice":
                 rollout_func = liars_dice_rollout_full_prompt_and_completion_parallelized_curriculum
                 reward_func = liars_dice_rollout_reward_func
+                training_args.initial_max_turn = 3
                 trainer_class = ActionMaskedGRPOTrainer
-            else:
-                raise ValueError(f"Unsupported environment_name: {training_args.environment_name}")
                 
             # Full prompt and completion rollout use ActionMaskedGRPOTrainer
-            training_args.max_completion_length = 32
+            training_args.max_completion_length = 16
             print("Training non-reasoning model with ActionMaskedGRPOTrainer")
             trainer = ActionMaskedGRPOTrainer(
                 model=model,

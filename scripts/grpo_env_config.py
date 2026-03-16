@@ -10,7 +10,56 @@ from model_utility import (
 )
 from copy import deepcopy
 from lrs_lookup import get_grpo_lr
+import json
+
 allow_find_lk_lr = False
+
+# ==============================================================================
+# GAME OVERRIDES — unified values matching tournament winner
+# ==============================================================================
+
+GAME_OVERRIDES = {
+    "gin_rummy": {
+        "vllm_max_model_length": 5248,
+        "warmup_steps": 35,
+        "min_lr_rate": 0.25,
+        "periodic_save_steps": 75,
+    },
+    "goofspiel": {
+        "vllm_max_model_length": 5248,
+        "warmup_steps": 35,
+        "min_lr_rate": 0.25,
+        "periodic_save_steps": 75,
+    },
+    "liars_dice": {
+        "vllm_max_model_length": 5248,
+        "warmup_steps": 35,
+        "min_lr_rate": 0.25,
+        "periodic_save_steps": 75,
+    },
+}
+
+# ---------- Per-model-size overrides for goofspiel ----------
+# Values matched to tournament winner (same as base GRPO_CONFIG)
+GOOFSPIEL_MODEL_OVERRIDES = {
+    "2_4_b": {"vllm_gpu_memory_utilization": 0.30, "rollouts_per_stage": 1280},
+    "4_5_b": {"vllm_gpu_memory_utilization": 0.35, "rollouts_per_stage": 1280},
+    "5_6_b": {"vllm_gpu_memory_utilization": 0.35, "rollouts_per_stage": 1280},
+    "6_9_b": {"vllm_gpu_memory_utilization": 0.35, "rollouts_per_stage": 1024},
+    "9_12_b": {"vllm_gpu_memory_utilization": 0.60, "rollouts_per_stage": 1280},
+}
+
+LIARS_DICE_MODEL_OVERRIDES = {
+    "2_4_b": {"vllm_gpu_memory_utilization": 0.30, "rollouts_per_stage": 1280},
+    "4_5_b": {"vllm_gpu_memory_utilization": 0.35, "rollouts_per_stage": 1280},
+    "5_6_b": {"vllm_gpu_memory_utilization": 0.35, "rollouts_per_stage": 1280},
+    "6_9_b": {"vllm_gpu_memory_utilization": 0.35, "rollouts_per_stage": 1024},
+    "9_12_b": {"vllm_gpu_memory_utilization": 0.60, "rollouts_per_stage": 1280},
+}
+
+# ==============================================================================
+# BASE GRPO CONFIG (1:1 with tournament winner)
+# ==============================================================================
 
 GRPO_CONFIG = {
     "0_1_b": {
@@ -24,7 +73,7 @@ GRPO_CONFIG = {
         "beta": 0.02,
         "num_generations": 4,
         "initial_max_turn": 1,
-        "rollouts_per_stage": 1280,  # Reduced for more frequent curriculum progression
+        "rollouts_per_stage": 1280,
     },
     "1_2_b": {
         "lr": 8e-6,
@@ -38,65 +87,52 @@ GRPO_CONFIG = {
         "rollouts_per_stage": 1280,
     },
     "2_4_b": {
-        "lr": 1e-4,
+        "lr": 8e-6,
         "distributed": "ddp",
         "gpu_count": 2,
-        "batch_size": 1,
-        "gradient_accumulation_steps": 16,
+        "batch_size": 2,
+        "gradient_accumulation_steps": 8,
         "vllm_gpu_memory_utilization": 0.3,
         "use_lora": True,
         "beta": 0.01,
-        "num_generations": 8,
+        "num_generations": 4,
         "rollouts_per_stage": 1280,
-        "rollout_warmup_rollouts": 0,
-        "mcts_warmup_optimizer_steps": 20,
     },
     "4_5_b": {
-        "lr": 1e-4,
+        "lr": 6e-6,
         "distributed": "ddp",
         "gpu_count": 2,
-        "batch_size": 1,
-        "gradient_accumulation_steps": 16,
-        "batch_size": 1,
-        "gradient_accumulation_steps": 16,
+        "batch_size": 2,
+        "gradient_accumulation_steps": 8,
         "use_lora": True,
-        "vllm_gpu_memory_utilization": 0.35,  # Reduced for Gin Rummy
+        "vllm_gpu_memory_utilization": 0.35,
         "beta": 0.01,
-        "num_generations": 8,
-        "num_generations": 8,
+        "num_generations": 4,
         "rollouts_per_stage": 1280,
-        "rollout_warmup_rollouts": 0,
-        "mcts_warmup_optimizer_steps": 20,
-        "rollout_warmup_rollouts": 0,
-        "mcts_warmup_optimizer_steps": 20,
     },
     "5_6_b": {
-        "lr": 1e-4,
+        "lr": 6e-6,
         "distributed": "ddp",
         "gpu_count": 2,
-        "batch_size": 1,
-        "gradient_accumulation_steps": 16,
+        "batch_size": 2,
+        "gradient_accumulation_steps": 8,
         "use_lora": True,
-        "vllm_gpu_memory_utilization": 0.35,  # Reduced for Gin Rummy
+        "vllm_gpu_memory_utilization": 0.35,
         "beta": 0.01,
-        "num_generations": 8,
+        "num_generations": 4,
         "rollouts_per_stage": 1280,
-        "rollout_warmup_rollouts": 0,
-        "mcts_warmup_optimizer_steps": 20,
     },
     "6_9_b": {
-        "lr": 1e-4,
+        "lr": 6e-6,
         "distributed": "ddp",
         "gpu_count": 4,
-        "batch_size": 1,
-        "gradient_accumulation_steps": 16,
+        "batch_size": 2,
+        "gradient_accumulation_steps": 4,
         "use_lora": True,
-        "vllm_gpu_memory_utilization": 0.35,  # Reduced for Gin Rummy (longer episodes = more KV cache)
+        "vllm_gpu_memory_utilization": 0.35,
         "beta": 0.01,
-        "num_generations": 8,
-        "rollouts_per_stage": 1024,  # Increased from 768 for better curriculum
-        "rollout_warmup_rollouts": 0,
-        "mcts_warmup_optimizer_steps": 20,
+        "num_generations": 4,
+        "rollouts_per_stage": 1024,
     },
     "9_12_b": {
         "lr": 6e-6,
@@ -106,8 +142,6 @@ GRPO_CONFIG = {
         "batch_size": 16,
         "vllm_gpu_memory_utilization": 0.6,
         "beta": 0.01,
-        "rollout_warmup_rollouts": 0,
-        "mcts_warmup_optimizer_steps": 20,
     },
     "12_15_b": {
         "lr": 5e-6,
@@ -211,45 +245,61 @@ def get_run_cmd(config: dict, gpu_nums: int):
 
     start_cmd = "python"
     run_type = config["distributed"]
-    # if gpu_nums > 1 and run_type == "ddp":
-    gpu_nums = get_gpu_count()
+    detected_gpus = get_gpu_count()
+    gpu_nums = detected_gpus if detected_gpus > 0 else gpu_nums
     start_cmd = f"torchrun --nproc_per_node={gpu_nums}"
     if run_type == "ds":
         start_cmd = f"deepspeed"
 
+    # Game-specific overrides
+    env_name = config.get("environment_name", "")
+    if env_name in ["goofspiel", "goof_spiel"]:
+        game_overrides = GAME_OVERRIDES["goofspiel"]
+    elif env_name == "liars_dice":
+        game_overrides = GAME_OVERRIDES["liars_dice"]
+    else:
+        game_overrides = GAME_OVERRIDES["gin_rummy"]
+
+    vllm_max_model_length = game_overrides["vllm_max_model_length"]
+    warmup_steps = game_overrides["warmup_steps"]
+
+    config["_warmup_steps"] = warmup_steps
+    config["_vllm_max_model_length"] = vllm_max_model_length
+    config["_lr_scheduler_kwargs"] = json.dumps({"min_lr_rate": config["min_lr_rate"]})
+
     template = (
         start_cmd
-        + """ train_grpo_env.py \
-    --request_path {request_path} \
-    --environment_name {environment_name} \
-    --bf16 True \
-    --report_to wandb \
-    --output_dir /workspace/data/trained_model \
-    --num_train_epochs {epoch_num} \
-    --per_device_train_batch_size {batch_size} \
-    --per_device_eval_batch_size {eval_batch_size} \
-    --gradient_accumulation_steps {gradient_accumulation_steps} \
-    --eval_accumulation_steps 1 \
-    --eval_strategy no \
-    --save_strategy no \
-    --logging_steps 1 \
-    --learning_rate {learning_rate} \
-    --weight_decay 0. \
-    --warmup_steps 35 \
-    --lr_scheduler_type cosine_with_min_lr \
-    --lr_scheduler_kwargs "{\\"min_lr_rate\\": {min_lr_rate}}" \
-    --tf32 True \
-    --gradient_checkpointing {gradient_checkpointing} \
-    --optim {optimizer} \
-    --use_liger {use_liger} --num_generations {num_generations} --vllm_mode colocate --vllm_gpu_memory_utilization {vllm_gpu_memory_utilization} \
-    --disable_fa {disable_fa} \
-    --disable_action_mask {disable_action_mask} \
-    --beta {beta} \
-    --num_generations {num_generations} \
-    --loss_type dr_grpo \
-    --num_iterations 2 \
-    --do_eval False \
-    --vllm_max_model_length 16384"""
+        + """ train_grpo_env.py \\
+    --request_path {request_path} \\
+    --environment_name {environment_name} \\
+    --bf16 True \\
+    --report_to wandb \\
+    --output_dir /workspace/data/trained_model \\
+    --num_train_epochs {epoch_num} \\
+    --per_device_train_batch_size {batch_size} \\
+    --per_device_eval_batch_size {eval_batch_size} \\
+    --gradient_accumulation_steps {gradient_accumulation_steps} \\
+    --eval_accumulation_steps 1 \\
+    --eval_strategy no \\
+    --save_strategy no \\
+    --logging_steps 1 \\
+    --learning_rate {learning_rate} \\
+    --weight_decay 0. \\
+    --warmup_steps {_warmup_steps} \\
+    --lr_scheduler_type cosine_with_min_lr \\
+    --lr_scheduler_kwargs '{_lr_scheduler_kwargs}' \\
+    --tf32 True \\
+    --gradient_checkpointing {gradient_checkpointing} \\
+    --optim {optimizer} \\
+    --use_liger {use_liger} --num_generations {num_generations} --vllm_mode colocate --vllm_gpu_memory_utilization {vllm_gpu_memory_utilization} \\
+    --disable_fa {disable_fa} \\
+    --disable_action_mask {disable_action_mask} \\
+    --beta {beta} \\
+    --num_generations {num_generations} \\
+    --loss_type dr_grpo \\
+    --num_iterations 2 \\
+    --do_eval False \\
+    --vllm_max_model_length {_vllm_max_model_length}"""
     )
 
     if config.get("use_lora", False):
@@ -261,10 +311,6 @@ def get_run_cmd(config: dict, gpu_nums: int):
         template += " --use_vllm True"
     else:
         template += " --use_vllm False"
-
-    template += f" --log_completions False"
-
-    template += f" --log_completions False"
 
     if run_type == "ds":
         template = template + """ --deepspeed ds_config/zero3.json"""
@@ -285,15 +331,7 @@ def get_run_cmd(config: dict, gpu_nums: int):
         template = template + f" --initial_max_turn {config.get('initial_max_turn', 2)}"
     if config.get("rollouts_per_stage", 1280) != 1280:
         template = template + f" --rollouts_per_stage {config.get('rollouts_per_stage', 1280)}"
-    if config.get("rollout_warmup_rollouts") is not None:
-        template = template + f" --rollout_warmup_rollouts {config.get('rollout_warmup_rollouts')}"
-    if config.get("mcts_warmup_optimizer_steps") is not None:
-        template = template + f" --mcts_warmup_optimizer_steps {config.get('mcts_warmup_optimizer_steps')}"
-    if config.get("rollout_warmup_rollouts") is not None:
-        template = template + f" --rollout_warmup_rollouts {config.get('rollout_warmup_rollouts')}"
-    if config.get("mcts_warmup_optimizer_steps") is not None:
-        template = template + f" --mcts_warmup_optimizer_steps {config.get('mcts_warmup_optimizer_steps')}"
-        
+
     print(f"template: {template}", flush=True)
     return template
 
@@ -307,11 +345,21 @@ def get_training_json(train_info: dict) -> dict:
     if model_name in ["mistralai/Mistral-7B-Instruct-v0.3", "mistralai/Mistral-7B-Instruct-v0.2"]:
         config = GRPO_CONFIG["6_9_b"]
     print(f"config: {config}")
+
+    # Get game-specific overrides
+    env_name = train_info.get("dataset_type", {}).get("environment_name", "")
+    if env_name in ["goofspiel", "goof_spiel"]:
+        game_overrides = GAME_OVERRIDES["goofspiel"]
+    elif env_name == "liars_dice":
+        game_overrides = GAME_OVERRIDES["liars_dice"]
+    else:
+        game_overrides = GAME_OVERRIDES["gin_rummy"]
+
     run_config = {
         "epoch_num": 2,
         "batch_size": config["batch_size"],
         "learning_rate": config["lr"],
-        "min_lr_rate": 0.25,
+        "min_lr_rate": game_overrides["min_lr_rate"],
         "use_liger": False,
         "optimizer": "paged_adamw_8bit",
         "use_lora": config.get("use_lora", False),
@@ -331,13 +379,7 @@ def get_training_json(train_info: dict) -> dict:
         "num_generations": config.get("num_generations", 4),
         "initial_max_turn": config.get("initial_max_turn", 2),
         "rollouts_per_stage": config.get("rollouts_per_stage", 1280),
-        "rollout_warmup_rollouts": config.get("rollout_warmup_rollouts"),
-        "mcts_warmup_optimizer_steps": config.get("mcts_warmup_optimizer_steps"),
-        "rollout_warmup_rollouts": config.get("rollout_warmup_rollouts"),
-        "mcts_warmup_optimizer_steps": config.get("mcts_warmup_optimizer_steps"),
-        "environment_name": train_info.get("dataset_type", {}).get("environment_name"),
-        "log_completions": config.get("log_completions", True),
-        "log_completions": config.get("log_completions", True),
+        "environment_name": env_name,
     }
 
     if model_name == "OpenAssistant/oasst-sft-4-pythia-12b-epoch-3.5":
@@ -350,7 +392,7 @@ def get_training_json(train_info: dict) -> dict:
     train_request["save_before_remaining_time"] = 10
     train_request["min_steps"] = 100
     train_request["adjust_batch_size"] = False
-    train_request["periodic_save_steps"] = 75
+    train_request["periodic_save_steps"] = game_overrides["periodic_save_steps"]
 
     total_batch_size = run_config["batch_size"] * run_config["gpu_nums"]
 
