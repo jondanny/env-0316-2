@@ -6,8 +6,9 @@ import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from threading import Lock, Semaphore
+from typing import Optional
 
-import requests
+from core.rollout_utils import remove_reasoning_tags, requests_post_with_retry
 from trl.experimental.openenv import generate_rollout_completions
 
 GAME_TO_TASK_ID_RANGE = {
@@ -51,14 +52,6 @@ STRATEGY TIPS:
 - Prefer calling Liar when the required quantity is implausibly high.
 - Avoid large overbids unless your private dice strongly support it.
 """
-
-REASONING_TAG_PAIRS = [
-    ("think", "think"),
-    ("thinking", "thinking"),
-    ("reasoning", "reasoning"),
-    ("thought", "thought"),
-    ("reflection", "reflection"),
-]
 
 _ROLLOUT_STATE: dict = {}
 
@@ -120,16 +113,20 @@ class EpisodeTraceLogger:
 
 
 class CurriculumScheduler:
-    """Progressive turn-limit curriculum."""
+    """Progressive turn-limit curriculum with optional optimizer-step-based hint decay and MCTS ramp."""
 
     def __init__(
         self,
         initial_max_turn: int = 2,
         final_max_turn: int = 20,
         rollouts_per_stage: int = 1280,
-        initial_hint_prob: float = 0.0,
+        initial_hint_prob: float = 0.3,
         final_hint_prob: float = 0.0,
         warmup_rollouts: int = 128,
+        hint_decay_optimizer_steps: int = 100,
+        mcts_warmup_optimizer_steps: Optional[int] = None,
+        initial_mcts_sims: int = 5,
+        final_mcts_sims: int = 25,
     ):
         self.initial_max_turn = initial_max_turn
         self.final_max_turn = final_max_turn
@@ -137,6 +134,10 @@ class CurriculumScheduler:
         self.initial_hint_prob = initial_hint_prob
         self.final_hint_prob = final_hint_prob
         self.warmup_rollouts = warmup_rollouts
+        self.hint_decay_optimizer_steps = hint_decay_optimizer_steps
+        self.mcts_warmup_optimizer_steps = mcts_warmup_optimizer_steps or 0
+        self.initial_mcts_sims = initial_mcts_sims
+        self.final_mcts_sims = final_mcts_sims
         self.total_rollouts = 0
 
     def get_max_turn(self) -> int:
@@ -146,7 +147,13 @@ class CurriculumScheduler:
         stage = adjusted_rollouts // self.rollouts_per_stage
         return min(self.initial_max_turn + stage, self.final_max_turn)
 
-    def get_hint_prob(self) -> float:
+    def get_hint_prob(self, optimizer_step: Optional[int] = None) -> float:
+        if optimizer_step is not None and self.hint_decay_optimizer_steps > 0:
+            progress = min(max(optimizer_step, 0) / self.hint_decay_optimizer_steps, 1.0)
+            return max(
+                self.initial_hint_prob - progress * (self.initial_hint_prob - self.final_hint_prob),
+                self.final_hint_prob,
+            )
         if self.total_rollouts < self.warmup_rollouts:
             return self.initial_hint_prob
         total_stages = max(self.final_max_turn - self.initial_max_turn, 1)
@@ -156,27 +163,17 @@ class CurriculumScheduler:
         current_prob = self.initial_hint_prob - progress * (self.initial_hint_prob - self.final_hint_prob)
         return max(current_prob, self.final_hint_prob)
 
+    def get_mcts_sims(self, optimizer_step: Optional[int] = None) -> int:
+        if self.mcts_warmup_optimizer_steps <= 0:
+            return self.final_mcts_sims
+        current_step = optimizer_step or 0
+        progress = min(max(current_step, 0) / self.mcts_warmup_optimizer_steps, 1.0)
+        return int(
+            self.initial_mcts_sims + progress * (self.final_mcts_sims - self.initial_mcts_sims)
+        )
+
     def step(self, num_rollouts: int = 1) -> None:
         self.total_rollouts += num_rollouts
-
-
-def remove_reasoning_tags(text: str) -> str:
-    cleaned = text
-    for tag_name, close_name in REASONING_TAG_PAIRS:
-        cleaned = re.sub(
-            rf"<{tag_name}>.*?</{close_name}>",
-            "",
-            cleaned,
-            flags=re.DOTALL | re.IGNORECASE,
-        )
-        close_tag = f"</{close_name}>"
-        if close_tag in cleaned:
-            cleaned = cleaned.split(close_tag)[-1]
-        open_match = re.search(rf"<{tag_name}>", cleaned, flags=re.IGNORECASE)
-        if open_match:
-            cleaned = cleaned[: open_match.start()]
-    cleaned = re.sub(r"\n\s*\n\s*\n", "\n\n", cleaned)
-    return cleaned.strip()
 
 
 def _extract_legal_action_map(observation: str) -> dict[str, str]:
@@ -231,11 +228,19 @@ def _extract_state_features(observation: str) -> dict:
     current_bid_match = re.search(r'Current bid:\s*"([^"]+)"', observation)
     current_bid = _extract_bid_tuple(current_bid_match.group(1)) if current_bid_match else None
 
+    # Refined wild-six detection: look for explicit "6s are wild" or "wild 6" phrasing
+    obs_lower = observation.lower()
+    wild_six_enabled = (
+        "6s are wild" in obs_lower
+        or "6's are wild" in obs_lower
+        or "wild 6" in obs_lower
+        or ("wild" in obs_lower and "6" in obs_lower and "dice" in obs_lower)
+    )
     return {
         "own_dice": dice,
         "total_dice": total_dice,
         "current_bid": current_bid,
-        "wild_six_enabled": "wild" in observation.lower() and "6" in observation,
+        "wild_six_enabled": wild_six_enabled,
     }
 
 
@@ -381,7 +386,9 @@ def _build_env_pool(server_urls: list[str]) -> list[dict[str, str]]:
         try:
             print(f"[INIT] Initializing env on server {idx}: {base_url}")
             payload = {"task_id": init_task_id, "seed": 42, **MCTS_CONFIG}
-            res = requests.post(f"{base_url}/reset", json=payload, timeout=INIT_TIMEOUT_SECONDS)
+            res = requests_post_with_retry(
+                f"{base_url}/reset", json=payload, timeout=INIT_TIMEOUT_SECONDS
+            )
             res.raise_for_status()
             env_pool.append({"base_url": base_url})
             print(f"[INIT] Server {idx} ready")
@@ -405,8 +412,10 @@ def _initialize_rollout_state(trainer) -> None:
     rollout_per_stage = int(getattr(trainer.args, "rollouts_per_stage", 1280))
     initial_max_turn = int(getattr(trainer.args, "initial_max_turn", 2))
     final_max_turn = int(os.environ.get("LIARS_DICE_FINAL_MAX_TURN", "20"))
-    initial_hint_prob = float(os.environ.get("LIARS_DICE_INITIAL_HINT_PROB", "0.0"))
+    initial_hint_prob = float(os.environ.get("LIARS_DICE_INITIAL_HINT_PROB", "0.3"))
     final_hint_prob = float(os.environ.get("LIARS_DICE_FINAL_HINT_PROB", "0.0"))
+    mcts_warmup = getattr(trainer.args, "mcts_warmup_optimizer_steps", None)
+    warmup_rollouts = getattr(trainer.args, "rollout_warmup_rollouts", None) or 128
 
     _ROLLOUT_STATE["rank"] = rank
     _ROLLOUT_STATE["env_pool"] = env_pool
@@ -419,7 +428,11 @@ def _initialize_rollout_state(trainer) -> None:
         rollouts_per_stage=rollout_per_stage,
         initial_hint_prob=initial_hint_prob,
         final_hint_prob=final_hint_prob,
-        warmup_rollouts=128,
+        warmup_rollouts=warmup_rollouts,
+        hint_decay_optimizer_steps=100,
+        mcts_warmup_optimizer_steps=mcts_warmup,
+        initial_mcts_sims=5,
+        final_mcts_sims=25,
     )
     _ROLLOUT_STATE["initialized"] = True
 
@@ -435,9 +448,14 @@ def _initialize_rollout_state(trainer) -> None:
         print("[EPISODE_TRACE] Disabled (set EPISODE_TRACE_ENABLED=1 and EPISODE_TRACE_DIR)")
 
 
-def _reset_environment(env_endpoint: str, game_id: int, timeout: int) -> tuple[str, str]:
-    payload = {"task_id": game_id, "seed": random.randint(0, 2**31 - 1), **MCTS_CONFIG}
-    reset_res = requests.post(f"{env_endpoint}/reset", json=payload, timeout=timeout)
+def _reset_environment(
+    env_endpoint: str, game_id: int, timeout: int, mcts_sims: Optional[int] = None
+) -> tuple[str, str]:
+    mcts_config = {**MCTS_CONFIG}
+    if mcts_sims is not None:
+        mcts_config["mcts_max_simulations"] = mcts_sims
+    payload = {"task_id": game_id, "seed": random.randint(0, 2**31 - 1), **mcts_config}
+    reset_res = requests_post_with_retry(f"{env_endpoint}/reset", json=payload, timeout=timeout)
     reset_res.raise_for_status()
     reset_data = reset_res.json()
     result_block = reset_data["result"]
@@ -453,7 +471,9 @@ def _step_environment(
     timeout: int,
 ) -> tuple[str, float, bool, dict]:
     step_payload = {"action": action_to_send, "episode_id": episode_id}
-    step_res = requests.post(f"{env_endpoint}/step", json=step_payload, timeout=timeout)
+    step_res = requests_post_with_retry(
+        f"{env_endpoint}/step", json=step_payload, timeout=timeout
+    )
     step_res.raise_for_status()
     step_data = step_res.json()
     step_block = step_data["result"]
@@ -536,11 +556,13 @@ def _rollout_parallelized_curriculum(
 
     tokenizer = trainer.processing_class
     timeout = REQUEST_TIMEOUT_SECONDS
+    current_optimizer_step = getattr(getattr(trainer, "state", None), "global_step", 0)
     current_max_turn = curriculum.get_max_turn()
-    current_hint_prob = curriculum.get_hint_prob()
+    current_hint_prob = curriculum.get_hint_prob(current_optimizer_step)
+    current_mcts_sims = curriculum.get_mcts_sims(current_optimizer_step)
     print(
         f"[CURRICULUM] Rollout {curriculum.total_rollouts}: "
-        f"max_turn={current_max_turn}, hint_prob={current_hint_prob:.2f}"
+        f"max_turn={current_max_turn}, hint_prob={current_hint_prob:.2f}, mcts_sims={current_mcts_sims}"
     )
 
     def run_single_prompt(index: int, prompt: str):
@@ -575,6 +597,7 @@ def _rollout_parallelized_curriculum(
                 env_endpoint=env_endpoint,
                 game_id=game_id,
                 timeout=timeout,
+                mcts_sims=current_mcts_sims,
             )
         except Exception as e:
             print(f"Failed to reset environment (Game {game_id}): {e}")

@@ -1,9 +1,10 @@
 import os
 import re
 import random
-import requests
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Semaphore
+
+from core.rollout_utils import remove_reasoning_tags, requests_post_with_retry
 from trl.experimental.openenv import generate_rollout_completions
 
 
@@ -125,38 +126,6 @@ def get_hand_cards(observation_text: str, player_id: int = 0) -> list[int]:
     return [int(card) for card in string_cards]
 
 
-REASONING_TAG_PAIRS = [
-    ("think", "think"),
-    ("thinking", "thinking"),
-    ("reasoning", "reasoning"),
-    ("thought", "thought"),
-    ("reflection", "reflection"),
-]
-
-def remove_reasoning_tags(text: str) -> str:
-
-    cleaned = text
-
-    for tag_name, close_name in REASONING_TAG_PAIRS:
-        cleaned = re.sub(
-            rf"<{tag_name}>.*?</{close_name}>",
-            "",
-            cleaned,
-            flags=re.DOTALL | re.IGNORECASE,
-        )
-
-        close_tag = f"</{close_name}>"
-        if close_tag in cleaned:
-            cleaned = cleaned.split(close_tag)[-1]
-
-        open_match = re.search(rf"<{tag_name}>", cleaned, flags=re.IGNORECASE)
-        if open_match:
-            cleaned = cleaned[: open_match.start()]
-
-    cleaned = re.sub(r"\n\s*\n\s*\n", "\n\n", cleaned)
-    return cleaned.strip()
-
-
 class CurriculumScheduler:
     """
     Manages curriculum learning parameters throughout training.
@@ -271,7 +240,7 @@ def rollout_first_prompt_and_completion(prompts: list[str], trainer, max_turns: 
         try:
             print(f"Initializing environment on rank {rank} at {base_url}...")
             payload = {"task_id": games_to_task_id_range[selected_game][0], "seed": 42, "opponent": "mcts"}
-            create_res = requests.post(f"{base_url}/reset", json=payload, timeout=300)
+            create_res = requests_post_with_retry(f"{base_url}/reset", json=payload, timeout=300)
             create_res.raise_for_status()
             rollout_first_prompt_and_completion.initialized = True
             print(f"Environment initialized. Rank: {rank}.")
@@ -308,7 +277,7 @@ def rollout_first_prompt_and_completion(prompts: list[str], trainer, max_turns: 
         payload = {"task_id": game_id, "seed": 42, "opponent": "mcts"}
         
         try:
-            reset_res = requests.post(f"{env_endpoint}/reset", json=payload, timeout=TIMEOUT)
+            reset_res = requests_post_with_retry(f"{env_endpoint}/reset", json=payload, timeout=TIMEOUT)
             reset_res.raise_for_status()
             reset_data = reset_res.json()
             result_block = reset_data["result"]
@@ -361,7 +330,7 @@ def rollout_first_prompt_and_completion(prompts: list[str], trainer, max_turns: 
             try:
                 formatted_observation = ""
                 step_payload = {"action": action_to_send, "episode_id": episode_id}
-                step_res = requests.post(f"{env_endpoint}/step", json=step_payload, timeout=TIMEOUT)
+                step_res = requests_post_with_retry(f"{env_endpoint}/step", json=step_payload, timeout=TIMEOUT)
                 step_res.raise_for_status()
                 step_data = step_res.json()
                 step_block = step_data["result"]
@@ -444,7 +413,7 @@ def rollout_last_prompt_and_completion_parallelized_curriculum(
                 print(f"[INIT] Initializing env on server {idx}: {base_url}")
                 # Initialize with a test reset to ensure server is ready
                 payload = {"task_id": games_to_task_id_range[selected_game][0], "seed": 42, "opponent": "mcts"}
-                res = requests.post(f"{base_url}/reset", json=payload, timeout=300)
+                res = requests_post_with_retry(f"{base_url}/reset", json=payload, timeout=300)
                 res.raise_for_status()
                 env_pool.append({"base_url": base_url})
                 print(f"[INIT] Server {idx} ready")
@@ -507,7 +476,7 @@ def rollout_last_prompt_and_completion_parallelized_curriculum(
         payload = {"task_id": game_id, "seed": 42, "opponent": "mcts"}
 
         try:
-            reset_res = requests.post(f"{env_endpoint}/reset", json=payload, timeout=TIMEOUT)
+            reset_res = requests_post_with_retry(f"{env_endpoint}/reset", json=payload, timeout=TIMEOUT)
             reset_res.raise_for_status()
             reset_data = reset_res.json()
             result_block = reset_data["result"]
@@ -552,7 +521,7 @@ def rollout_last_prompt_and_completion_parallelized_curriculum(
             try:
                 formatted_observation = ""
                 step_payload = {"action": str(action_id), "episode_id": episode_id}
-                step_res = requests.post(f"{env_endpoint}/step", json=step_payload, timeout=TIMEOUT)
+                step_res = requests_post_with_retry(f"{env_endpoint}/step", json=step_payload, timeout=TIMEOUT)
                 step_res.raise_for_status()
                 step_data = step_res.json()
                 step_block = step_data["result"]
@@ -737,7 +706,7 @@ def rollout_full_prompt_and_completion_parallelized_curriculum(
                 print(f"[INIT] Initializing env on server {idx}: {base_url}")
                 # Initialize with a test reset to ensure server is ready
                 payload = {"task_id": games_to_task_id_range[selected_game][0], "seed": 42, "opponent": "mcts"}
-                res = requests.post(f"{base_url}/reset", json=payload, timeout=300)
+                res = requests_post_with_retry(f"{base_url}/reset", json=payload, timeout=300)
                 res.raise_for_status()
                 env_pool.append({"base_url": base_url})
                 print(f"[INIT] Server {idx} ready")
@@ -812,7 +781,7 @@ def rollout_full_prompt_and_completion_parallelized_curriculum(
         payload = {"task_id": game_id, "seed": 42, "opponent": "mcts"}
 
         try:
-            reset_res = requests.post(f"{env_endpoint}/reset", json=payload, timeout=TIMEOUT)
+            reset_res = requests_post_with_retry(f"{env_endpoint}/reset", json=payload, timeout=TIMEOUT)
             reset_res.raise_for_status()
             reset_data = reset_res.json()
             result_block = reset_data["result"]
@@ -922,7 +891,7 @@ def rollout_full_prompt_and_completion_parallelized_curriculum(
             try:
                 formatted_observation = ""
                 step_payload = {"action": action_to_send, "episode_id": episode_id}
-                step_res = requests.post(f"{env_endpoint}/step", json=step_payload, timeout=TIMEOUT)
+                step_res = requests_post_with_retry(f"{env_endpoint}/step", json=step_payload, timeout=TIMEOUT)
                 step_res.raise_for_status()
                 step_data = step_res.json()
                 step_block = step_data["result"]

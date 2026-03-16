@@ -1,13 +1,13 @@
 import os
 import re
 import random
-import requests
 from typing import Optional
 from collections import Counter
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Semaphore
 
+from core.rollout_utils import remove_reasoning_tags, requests_post_with_retry
 from trl.experimental.openenv import generate_rollout_completions
 
 
@@ -316,10 +316,16 @@ class RewardCalculator:
         is_invalid: bool = False,
     ) -> float:
         """
-        Per-step reward. Only tracks invalid actions now.
+        Per-step reward: invalid penalty, plus small bonus for deadwood decrease.
         """
         if is_invalid:
             return self.invalid_penalty
+        # Small shaping bonus when deadwood decreases
+        if len(states) >= 2:
+            prev_dw = states[-2].deadwood
+            curr_dw = states[-1].deadwood
+            if curr_dw < prev_dw:
+                return 0.02
         return 0.0
 
     def calculate_episode_reward(
@@ -360,49 +366,57 @@ class RewardCalculator:
             deadwood_component *= 1.5
 
         return deadwood_component + terminal + invalid_total
-    
-    
-REASONING_TAG_PAIRS = [
-    ("think", "think"),
-    ("thinking", "thinking"),
-    ("reasoning", "reasoning"),
-    ("thought", "thought"),
-    ("reflection", "reflection"),
-]
-
-def remove_reasoning_tags(text: str) -> str:
-
-    cleaned = text
-
-    for tag_name, close_name in REASONING_TAG_PAIRS:
-        cleaned = re.sub(
-            rf"<{tag_name}>.*?</{close_name}>",
-            "",
-            cleaned,
-            flags=re.DOTALL | re.IGNORECASE,
-        )
-
-        close_tag = f"</{close_name}>"
-        if close_tag in cleaned:
-            cleaned = cleaned.split(close_tag)[-1]
-
-        open_match = re.search(rf"<{tag_name}>", cleaned, flags=re.IGNORECASE)
-        if open_match:
-            cleaned = cleaned[: open_match.start()]
-
-    cleaned = re.sub(r"\n\s*\n\s*\n", "\n\n", cleaned)
-    return cleaned.strip()
 
 
-def extract_action_id(completion_text: str) -> str:
+def _extract_legal_action_map(observation: str) -> dict[str, str]:
+    """Extract legal action ID -> label mapping from observation."""
+    if not observation:
+        return {}
+    match = re.search(
+        r"Legal Actions:\s*\n(.*?)(?:\n\nYour choice|\nYour choice|\Z)",
+        observation,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    if not match:
+        return {}
+    block = match.group(1)
+    mapping: dict[str, str] = {}
+    for raw_line in block.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "->" in line:
+            left, right = line.split("->", 1)
+            action_id = left.strip()
+            label = right.strip()
+        else:
+            action_id = line.strip()
+            label = action_id
+        if re.fullmatch(r"-?\d+", action_id):
+            mapping[action_id] = label
+    return mapping
+
+
+def extract_action_id(completion_text: str, legal_action_map: Optional[dict[str, str]] = None) -> str:
     """
-    Extract a clean numeric action ID from model completion text.
+    Extract action ID from model completion. If legal_action_map is provided,
+    validate and fallback to first legal action when invalid.
     """
     cleaned = remove_reasoning_tags(completion_text)
     if cleaned.endswith("</s>"):
         cleaned = cleaned[:-5].strip()
     if "Action:" in cleaned:
         cleaned = cleaned.split("Action:")[-1].strip()
+
+    # Try to find a matching legal action
+    if legal_action_map:
+        for num in re.findall(r"-?\d+", cleaned):
+            if num in legal_action_map:
+                return num
+        # Fallback to first legal action if no valid match
+        if legal_action_map:
+            return sorted(legal_action_map.keys(), key=lambda x: int(x))[0]
+
     match = re.search(r"-?\d+", cleaned)
     return match.group(0) if match else cleaned.strip()
 
@@ -530,7 +544,7 @@ def rollout_last_prompt_and_completion_parallelized_curriculum(
                 print(f"[INIT] Initializing env on server {idx}: {base_url}")
                 # Initialize with a test reset to ensure server is ready
                 payload = {"task_id": games_to_task_id_range[selected_game][0], "seed": 42, "opponent": "mcts", "mcts_max_simulations": 25, "mcts_num_rollouts": 1}
-                res = requests.post(f"{base_url}/reset", json=payload, timeout=300)
+                res = requests_post_with_retry(f"{base_url}/reset", json=payload, timeout=300)
                 res.raise_for_status()
                 env_pool.append({"base_url": base_url})
                 print(f"[INIT] Server {idx} ready")
@@ -626,7 +640,7 @@ def rollout_last_prompt_and_completion_parallelized_curriculum(
         payload = {"task_id": game_id, "seed": random.randint(0, 2**31 - 1), "opponent": "mcts", "mcts_max_simulations": current_mcts_sims, "mcts_num_rollouts": 1}
 
         try:
-            reset_res = requests.post(f"{env_endpoint}/reset", json=payload, timeout=TIMEOUT)
+            reset_res = requests_post_with_retry(f"{env_endpoint}/reset", json=payload, timeout=TIMEOUT)
             reset_res.raise_for_status()
             reset_data = reset_res.json()
             result_block = reset_data["result"]
@@ -645,8 +659,8 @@ def rollout_last_prompt_and_completion_parallelized_curriculum(
             return index, None
 
         # --- Build Conversation History ---
-        # Fisrt make system prompt
-        system_prompt = "You are playing gin_rummy.\n\n# Game Rules\nGIN RUMMY RULES:\n\nSETUP:\n- 52-card deck, each player receives 7-10 cards (variant dependent)\n- Goal: Form MELDS to minimize DEADWOOD (unmelded cards)\n\nMELDS (Valid Combinations):\n1. SET: 3+ cards of SAME RANK (e.g., 7\u2660 7\u2665 7\u2663)\n2. RUN: 3+ CONSECUTIVE cards of SAME SUIT (e.g., 5\u2666 6\u2666 7\u2666)\nExamples:\n- Valid runs: A\u2660-2\u2660-3\u2660, 9\u2665-10\u2665-J\u2665-Q\u2665, 10\u2663-J\u2663-Q\u2663-K\u2663\n- Invalid: K\u2660-A\u2660-2\u2660 (Ace is LOW only, not wraparound)\n\nCARD NOTATION:\n- Ranks: A(Ace), 2-9, T(10), J(Jack), Q(Queen), K(King)\n- Suits: s(spades\u2660), h(hearts\u2665), d(diamonds\u2666), c(clubs\u2663)\n- Example: 7c = 7 of clubs, Th = 10 of hearts, As = Ace of spades\n\nGAME PHASES:\n1. FirstUpcard: Choose to draw first upcard or pass (action IDs: 52=Draw upcard, 54=Pass)\n2. Draw: Choose to draw from upcard or stock pile (action IDs: 52=Draw upcard, 53=Draw stock)\n3. Discard: Choose which card to discard (action ID = card's index number, shown in Legal Actions)\n4. Layoff: After opponent knocks, add cards to their melds or pass (action IDs: card indices or 54=Pass)\n5. Knock: Declare end of hand when deadwood \u2264 knock_card value\n\nEACH TURN:\n1. DRAW phase: Pick from stock pile (53) OR discard pile upcard (52)\n2. DISCARD phase: Choose ONE card from hand to discard (use card's action ID from Legal Actions)\n\nKNOCKING:\n- When deadwood \u2264 knock_card value (8-10), you MAY knock to end hand\n- Gin: ALL cards form melds (0 deadwood) = 25-point bonus\n\nSCORING: Winner scores difference in deadwood point values.\nCard Values: A=1, 2-10=face value, J=11, Q=12, K=13\n\nIMPORTANT: Always respond with the action ID number ONLY, never card names.\n\n\n# Output Format\nYou must respond with ONLY the action ID (a single number).\nDo NOT include descriptions or explanations.\n\nExamples:\n- For action \"0 -> roll\": respond \"0\"\n- For action \"89 -> a3\": respond \"89\""
+        # First make system prompt
+        system_prompt = "You are playing gin_rummy.\n\n# Game Rules\nGIN RUMMY RULES:\n\nSETUP:\n- 52-card deck, each player receives 7-10 cards (variant dependent)\n- Goal: Form MELDS to minimize DEADWOOD (unmelded cards)\n\nMELDS (Valid Combinations):\n1. SET: 3+ cards of SAME RANK (e.g., 7\u2660 7\u2665 7\u2663)\n2. RUN: 3+ CONSECUTIVE cards of SAME SUIT (e.g., 5\u2666 6\u2666 7\u2666)\nExamples:\n- Valid runs: A\u2660-2\u2660-3\u2660, 9\u2665-10\u2665-J\u2665-Q\u2665, 10\u2663-J\u2663-Q\u2663-K\u2663\n- Invalid: K\u2660-A\u2660-2\u2660 (Ace is LOW only, not wraparound)\n\nCARD NOTATION:\n- Ranks: A(Ace), 2-9, T(10), J(Jack), Q(Queen), K(King)\n- Suits: s(spades\u2660), h(hearts\u2665), d(diamonds\u2666), c(clubs\u2663)\n- Example: 7c = 7 of clubs, Th = 10 of hearts, As = Ace of spades\n\nGAME PHASES:\n1. FirstUpcard: Choose to draw first upcard or pass (action IDs: 52=Draw upcard, 54=Pass)\n2. Draw: Choose to draw from upcard or stock pile (action IDs: 52=Draw upcard, 53=Draw stock)\n3. Discard: Choose which card to discard (action ID = card's index number, shown in Legal Actions)\n4. Layoff: After opponent knocks, add cards to their melds or pass (action IDs: card indices or 54=Pass)\n5. Knock: Declare end of hand when deadwood \u2264 knock_card value\n\nEACH TURN:\n1. DRAW phase: Pick from stock pile (53) OR discard pile upcard (52)\n2. DISCARD phase: Choose ONE card from hand to discard (use card's action ID from Legal Actions)\n\nKNOCKING:\n- When deadwood \u2264 knock_card value (8-10), you MAY knock to end hand\n- Gin: ALL cards form melds (0 deadwood) = 25-point bonus\n\nSCORING: Winner scores difference in deadwood point values.\nDeadwood Card Values: A=1, 2-9=face value, T/J/Q/K=10 each\n\nIMPORTANT: Always respond with the action ID number ONLY, never card names.\n\n\n# Output Format\nYou must respond with ONLY the action ID (a single number).\nDo NOT include descriptions or explanations.\n\nExamples:\n- For action \"0 -> roll\": respond \"0\"\n- For action \"89 -> a3\": respond \"89\""
         
         # Add suggestion for playing strategy based on curriculum
         if use_hints:
@@ -670,14 +684,15 @@ def rollout_last_prompt_and_completion_parallelized_curriculum(
             # Add completion to messages
             messages.append({"role": "assistant", "content": completion_text})
 
-            # --- Parse Action ---
-            action_to_send = extract_action_id(completion_text)
+            # --- Parse Action (validate against legal actions) ---
+            legal_action_map = _extract_legal_action_map(formatted_observation)
+            action_to_send = extract_action_id(completion_text, legal_action_map)
 
             # --- Step Environment (POST /step) ---
             try:
                 formatted_observation = ""
                 step_payload = {"action": action_to_send, "episode_id": episode_id}
-                step_res = requests.post(f"{env_endpoint}/step", json=step_payload, timeout=TIMEOUT)
+                step_res = requests_post_with_retry(f"{env_endpoint}/step", json=step_payload, timeout=TIMEOUT)
                 step_res.raise_for_status()
                 step_data = step_res.json()
                 step_block = step_data["result"]
@@ -832,7 +847,7 @@ def rollout_full_prompt_and_completion_parallelized_curriculum(
                 print(f"[INIT] Initializing env on server {idx}: {base_url}")
                 # Initialize with a test reset to ensure server is ready
                 payload = {"task_id": games_to_task_id_range[selected_game][0], "seed": 42, "opponent": "mcts", "mcts_max_simulations": 25, "mcts_num_rollouts": 1}
-                res = requests.post(f"{base_url}/reset", json=payload, timeout=300)
+                res = requests_post_with_retry(f"{base_url}/reset", json=payload, timeout=300)
                 res.raise_for_status()
                 env_pool.append({"base_url": base_url})
                 print(f"[INIT] Server {idx} ready")
@@ -933,7 +948,7 @@ def rollout_full_prompt_and_completion_parallelized_curriculum(
         payload = {"task_id": game_id, "seed": random.randint(0, 2**31 - 1), "opponent": "mcts", "mcts_max_simulations": current_mcts_sims, "mcts_num_rollouts": 1}
 
         try:
-            reset_res = requests.post(f"{env_endpoint}/reset", json=payload, timeout=TIMEOUT)
+            reset_res = requests_post_with_retry(f"{env_endpoint}/reset", json=payload, timeout=TIMEOUT)
             reset_res.raise_for_status()
             reset_data = reset_res.json()
             result_block = reset_data["result"]
@@ -952,8 +967,8 @@ def rollout_full_prompt_and_completion_parallelized_curriculum(
             return index, None
 
         # --- Build Conversation History ---
-        # Fisrt make system prompt
-        system_prompt = "You are playing gin_rummy.\n\n# Game Rules\nGIN RUMMY RULES:\n\nSETUP:\n- 52-card deck, each player receives 7-10 cards (variant dependent)\n- Goal: Form MELDS to minimize DEADWOOD (unmelded cards)\n\nMELDS (Valid Combinations):\n1. SET: 3+ cards of SAME RANK (e.g., 7\u2660 7\u2665 7\u2663)\n2. RUN: 3+ CONSECUTIVE cards of SAME SUIT (e.g., 5\u2666 6\u2666 7\u2666)\nExamples:\n- Valid runs: A\u2660-2\u2660-3\u2660, 9\u2665-10\u2665-J\u2665-Q\u2665, 10\u2663-J\u2663-Q\u2663-K\u2663\n- Invalid: K\u2660-A\u2660-2\u2660 (Ace is LOW only, not wraparound)\n\nCARD NOTATION:\n- Ranks: A(Ace), 2-9, T(10), J(Jack), Q(Queen), K(King)\n- Suits: s(spades\u2660), h(hearts\u2665), d(diamonds\u2666), c(clubs\u2663)\n- Example: 7c = 7 of clubs, Th = 10 of hearts, As = Ace of spades\n\nGAME PHASES:\n1. FirstUpcard: Choose to draw first upcard or pass (action IDs: 52=Draw upcard, 54=Pass)\n2. Draw: Choose to draw from upcard or stock pile (action IDs: 52=Draw upcard, 53=Draw stock)\n3. Discard: Choose which card to discard (action ID = card's index number, shown in Legal Actions)\n4. Layoff: After opponent knocks, add cards to their melds or pass (action IDs: card indices or 54=Pass)\n5. Knock: Declare end of hand when deadwood \u2264 knock_card value\n\nEACH TURN:\n1. DRAW phase: Pick from stock pile (53) OR discard pile upcard (52)\n2. DISCARD phase: Choose ONE card from hand to discard (use card's action ID from Legal Actions)\n\nKNOCKING:\n- When deadwood \u2264 knock_card value (8-10), you MAY knock to end hand\n- Gin: ALL cards form melds (0 deadwood) = 25-point bonus\n\nSCORING: Winner scores difference in deadwood point values.\nCard Values: A=1, 2-10=face value, J=11, Q=12, K=13\n\nIMPORTANT: Always respond with the action ID number ONLY, never card names.\n\n\n# Output Format\nYou must respond with ONLY the action ID (a single number).\nDo NOT include descriptions or explanations.\n\nExamples:\n- For action \"0 -> roll\": respond \"0\"\n- For action \"89 -> a3\": respond \"89\""
+        # First make system prompt
+        system_prompt = "You are playing gin_rummy.\n\n# Game Rules\nGIN RUMMY RULES:\n\nSETUP:\n- 52-card deck, each player receives 7-10 cards (variant dependent)\n- Goal: Form MELDS to minimize DEADWOOD (unmelded cards)\n\nMELDS (Valid Combinations):\n1. SET: 3+ cards of SAME RANK (e.g., 7\u2660 7\u2665 7\u2663)\n2. RUN: 3+ CONSECUTIVE cards of SAME SUIT (e.g., 5\u2666 6\u2666 7\u2666)\nExamples:\n- Valid runs: A\u2660-2\u2660-3\u2660, 9\u2665-10\u2665-J\u2665-Q\u2665, 10\u2663-J\u2663-Q\u2663-K\u2663\n- Invalid: K\u2660-A\u2660-2\u2660 (Ace is LOW only, not wraparound)\n\nCARD NOTATION:\n- Ranks: A(Ace), 2-9, T(10), J(Jack), Q(Queen), K(King)\n- Suits: s(spades\u2660), h(hearts\u2665), d(diamonds\u2666), c(clubs\u2663)\n- Example: 7c = 7 of clubs, Th = 10 of hearts, As = Ace of spades\n\nGAME PHASES:\n1. FirstUpcard: Choose to draw first upcard or pass (action IDs: 52=Draw upcard, 54=Pass)\n2. Draw: Choose to draw from upcard or stock pile (action IDs: 52=Draw upcard, 53=Draw stock)\n3. Discard: Choose which card to discard (action ID = card's index number, shown in Legal Actions)\n4. Layoff: After opponent knocks, add cards to their melds or pass (action IDs: card indices or 54=Pass)\n5. Knock: Declare end of hand when deadwood \u2264 knock_card value\n\nEACH TURN:\n1. DRAW phase: Pick from stock pile (53) OR discard pile upcard (52)\n2. DISCARD phase: Choose ONE card from hand to discard (use card's action ID from Legal Actions)\n\nKNOCKING:\n- When deadwood \u2264 knock_card value (8-10), you MAY knock to end hand\n- Gin: ALL cards form melds (0 deadwood) = 25-point bonus\n\nSCORING: Winner scores difference in deadwood point values.\nDeadwood Card Values: A=1, 2-9=face value, T/J/Q/K=10 each\n\nIMPORTANT: Always respond with the action ID number ONLY, never card names.\n\n\n# Output Format\nYou must respond with ONLY the action ID (a single number).\nDo NOT include descriptions or explanations.\n\nExamples:\n- For action \"0 -> roll\": respond \"0\"\n- For action \"89 -> a3\": respond \"89\""
         
         # Add suggestion for playing strategy based on curriculum
         if use_hints:
@@ -973,7 +988,10 @@ def rollout_full_prompt_and_completion_parallelized_curriculum(
             completion_ids = rollout_outputs.get("completion_ids", [])
             logprobs = rollout_outputs.get("logprobs", [])
             completion_text = tokenizer.decode(completion_ids, skip_special_tokens=True).strip()
-            action_to_send = extract_action_id(completion_text)
+            # Validate action against legal actions (observation is last user message)
+            current_obs = messages[-1]["content"] if messages and messages[-1]["role"] == "user" else ""
+            legal_action_map = _extract_legal_action_map(current_obs)
+            action_to_send = extract_action_id(completion_text, legal_action_map)
 
             # Check if prompt exceeds max length - end episode early to prevent context overflow
             if len(prompt_ids) > MAX_PROMPT_LEN:
@@ -1016,7 +1034,7 @@ def rollout_full_prompt_and_completion_parallelized_curriculum(
             try:
                 formatted_observation = ""
                 step_payload = {"action": action_to_send, "episode_id": episode_id}
-                step_res = requests.post(f"{env_endpoint}/step", json=step_payload, timeout=TIMEOUT)
+                step_res = requests_post_with_retry(f"{env_endpoint}/step", json=step_payload, timeout=TIMEOUT)
                 step_res.raise_for_status()
                 step_data = step_res.json()
                 step_block = step_data["result"]

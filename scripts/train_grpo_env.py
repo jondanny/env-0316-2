@@ -845,7 +845,7 @@ def main():
         # # First time rollout use default GRPO trainer
         if is_reasoning_tokenizer(tokenizer):
             print("Training reasoning tokenizer model")
-            if training_args.environment_name == "goof_spiel":
+            if training_args.environment_name in ("goof_spiel", "goofspiel"):
                 rollout_func = goof_spiel_rollout_last_prompt_and_completion_parallelized_curriculum
                 reward_func = goof_spiel_rollout_reward_func
                 training_args.initial_max_turn = 1
@@ -885,7 +885,7 @@ def main():
                 ],
             )
         elif training_args.disable_action_mask:
-            if training_args.environment_name == "goof_spiel":
+            if training_args.environment_name in ("goof_spiel", "goofspiel"):
                 rollout_func = goof_spiel_rollout_last_prompt_and_completion_parallelized_curriculum
                 reward_func = goof_spiel_rollout_reward_func
                 training_args.initial_max_turn = 1
@@ -924,7 +924,7 @@ def main():
                 ],
             )
         else:
-            if training_args.environment_name == "goof_spiel":
+            if training_args.environment_name in ("goof_spiel", "goofspiel"):
                 rollout_func = goof_spiel_rollout_full_prompt_and_completion_parallelized_curriculum
                 reward_func = goof_spiel_rollout_reward_func
                 trainer_class = ActionMaskedGRPOTrainer
